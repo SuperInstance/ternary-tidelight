@@ -45,7 +45,10 @@ pub struct TideClock {
 
 impl TideClock {
     pub fn new(sync_interval: u64) -> Self {
-        Self { tick: 0, sync_interval }
+        Self {
+            tick: 0,
+            sync_interval,
+        }
     }
 
     /// Advance by one tick.
@@ -102,7 +105,10 @@ pub struct Phase {
 
 impl Phase {
     pub fn new(offset: i64, period: u64) -> Self {
-        Self { offset, period: period.max(1) }
+        Self {
+            offset,
+            period: period.max(1),
+        }
     }
 
     /// Compute the effective offset at a given tick (wrapping around period).
@@ -300,7 +306,11 @@ impl TidePredictor {
         }
         // Fall back to full history span
         let span = history.last().unwrap().0 - history[0].0;
-        if span > 0 { span } else { 0 }
+        if span > 0 {
+            span
+        } else {
+            0
+        }
     }
 
     /// Number of observations for a room.
