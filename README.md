@@ -66,7 +66,7 @@ The TideClock is a simple monotonic counter. Sync ticks occur at multiples of `s
 
 Phase alignment uses modular arithmetic. A room with offset 5 and period 10 is in-phase when `(tick + 5) % 10 == 0`. The TidePool computes this for all rooms and reports alignment as a fraction.
 
-TidePredictor records (tick, Ternary) observations and attempts to detect periodicity by checking if values repeat at candidate periods. This is brute-force but works for short histories. For long histories or complex patterns, it falls back to the last known value.
+TidePredictor records (tick, Ternary) observations and takes the shortest period (up to 4096 ticks) that every observation agrees with over at least two turns. Gaps are allowed. With no such period it returns what was observed at that tick, or else the latest value.
 
 LightCycle uses interval arithmetic on the cycle phase. Day/night boundaries produce Zero (twilight) resource levels for one tick on each side of the transition.
 
