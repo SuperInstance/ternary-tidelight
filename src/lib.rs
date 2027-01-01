@@ -45,22 +45,25 @@ pub struct TideClock {
 
 impl TideClock {
     pub fn new(sync_interval: u64) -> Self {
-        Self { tick: 0, sync_interval }
+        Self {
+            tick: 0,
+            sync_interval,
+        }
     }
 
     /// Advance by one tick.
     pub fn advance(&mut self) {
-        self.tick += 1;
+        self.tick = self.tick.saturating_add(1);
     }
 
     /// Advance by n ticks.
     pub fn advance_by(&mut self, n: u64) {
-        self.tick += n;
+        self.tick = self.tick.saturating_add(n);
     }
 
     /// Is this a synchronization tick?
     pub fn is_sync_tick(&self) -> bool {
-        self.tick > 0 && self.tick % self.sync_interval == 0
+        self.sync_interval != 0 && self.tick > 0 && self.tick.is_multiple_of(self.sync_interval)
     }
 
     /// Ticks until next sync.
@@ -102,17 +105,16 @@ pub struct Phase {
 
 impl Phase {
     pub fn new(offset: i64, period: u64) -> Self {
-        Self { offset, period: period.max(1) }
+        Self {
+            offset,
+            period: period.max(1),
+        }
     }
 
     /// Compute the effective offset at a given tick (wrapping around period).
     pub fn effective_offset(&self, tick: u64) -> i64 {
-        let wrapped = (tick as i64 + self.offset) % self.period as i64;
-        if wrapped < 0 {
-            wrapped + self.period as i64
-        } else {
-            wrapped
-        }
+        // Wide arithmetic: neither the sum nor a large period can overflow.
+        (i128::from(tick) + i128::from(self.offset)).rem_euclid(i128::from(self.period)) as i64
     }
 
     /// Are two rooms in phase at this tick?
@@ -126,19 +128,22 @@ impl Phase {
         if eff == 0 {
             0
         } else {
-            (self.period as i64 - eff) as u64
+            self.period.wrapping_sub(eff as u64)
         }
     }
 
     /// Add two phases.
     pub fn add(&self, other: &Phase) -> Phase {
-        Phase::new(self.offset + other.offset, lcm(self.period, other.period))
+        Phase::new(
+            self.offset.saturating_add(other.offset),
+            lcm(self.period, other.period),
+        )
     }
 }
 
 /// Least common multiple.
 fn lcm(a: u64, b: u64) -> u64 {
-    a / gcd(a, b) * b
+    (a / gcd(a, b)).saturating_mul(b)
 }
 
 /// Greatest common divisor.
@@ -191,7 +196,9 @@ impl TidePool {
     pub fn in_phase_rooms(&self, tick: u64) -> Vec<&str> {
         self.rooms
             .iter()
-            .filter(|(_, &offset)| (tick + offset) % self.period == 0)
+            .filter(|(_, &offset)| {
+                (u128::from(tick) + u128::from(offset)) % u128::from(self.period) == 0
+            })
             .map(|(id, _)| id.as_str())
             .collect()
     }
@@ -223,6 +230,12 @@ pub struct TidePredictor {
     histories: HashMap<String, Vec<(u64, Ternary)>>,
 }
 
+impl Default for TidePredictor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TidePredictor {
     pub fn new() -> Self {
         Self {
@@ -238,70 +251,49 @@ impl TidePredictor {
             .push((tick, value));
     }
 
-    /// Predict the state at a future tick using the most recent observation's pattern.
-    /// Simple: returns the most recent value if we've seen this room before.
-    /// More sophisticated: checks for periodic repetition.
+    /// The value at `tick`: from the detected period if there is one,
+    /// otherwise what was observed at that tick, otherwise the latest
+    /// observation. `None` for a room never observed.
     pub fn predict(&self, room_id: &str, tick: u64) -> Option<Ternary> {
         let history = self.histories.get(room_id)?;
-        if history.is_empty() {
-            return None;
+        let latest = history.iter().max_by_key(|o| o.0)?.1;
+        let seen = history.iter().rev().find(|o| o.0 == tick).map(|o| o.1);
+        if seen.is_some() {
+            return seen;
         }
-
-        // Find periodicity: look for the shortest repeating pattern
-        let period = self.detect_period(room_id);
-        if period == 0 {
-            // No pattern; use last known value
-            return Some(history.last().unwrap().1);
-        }
-
-        // Map target tick into the pattern cycle
-        let base_tick = history[0].0;
-        if tick < base_tick {
-            return Some(history[0].1);
-        }
-        let offset = (tick - base_tick) % period;
-        // Find the observation at this offset
-        for &(t, v) in history {
-            if (t - base_tick) == offset {
-                return Some(v);
-            }
-        }
-        Some(history.last().unwrap().1)
+        let Some((period, base, table)) = Self::detect_period(history) else {
+            return Some(latest);
+        };
+        let residue = (i128::from(tick) - i128::from(base)).rem_euclid(i128::from(period)) as u64;
+        Some(table.get(&residue).copied().unwrap_or(latest))
     }
 
-    /// Detect the period of a room's history. Returns 0 if no pattern found.
-    fn detect_period(&self, room_id: &str) -> u64 {
-        let history = match self.histories.get(room_id) {
-            Some(h) if h.len() >= 2 => h,
-            _ => return 0,
-        };
-        // Simple heuristic: try periods from 1 to half the history length
-        let max_period = history.len() / 2;
-        for period in 1..=max_period.max(1) {
-            let period = period as u64;
-            let base_tick = history[0].0;
-            let mut matches = true;
+    /// The shortest period up to `MAX_PERIOD` that every observation agrees
+    /// with, seen for at least two full turns, with its value per residue.
+    fn detect_period(history: &[(u64, Ternary)]) -> Option<(u64, u64, HashMap<u64, Ternary>)> {
+        let base = history.iter().map(|o| o.0).min()?;
+        let span = history.iter().map(|o| o.0).max()? - base;
+        let longest = (span.saturating_add(1) / 2).min(Self::MAX_PERIOD);
+        'period: for period in 1..=longest {
+            let mut table = HashMap::new();
+            let mut repeated = false;
             for &(t, v) in history {
-                let idx = (t - base_tick) as usize;
-                if idx >= period as usize {
-                    let compare_idx = idx - period as usize;
-                    if compare_idx < history.len() {
-                        let (_, compare_v) = history[compare_idx];
-                        if v != compare_v {
-                            matches = false;
-                            break;
-                        }
+                if let Some(old) = table.insert((t - base) % period, v) {
+                    if old != v {
+                        continue 'period;
                     }
+                    repeated = true;
                 }
             }
-            if matches && period > 0 {
-                return period;
+            if repeated {
+                return Some((period, base, table));
             }
         }
-        // Fall back to full history span
-        let span = history.last().unwrap().0 - history[0].0;
-        if span > 0 { span } else { 0 }
+        None
     }
+
+    /// Longest period looked for.
+    const MAX_PERIOD: u64 = 4096;
 
     /// Number of observations for a room.
     pub fn observation_count(&self, room_id: &str) -> usize {
@@ -330,8 +322,8 @@ impl LightCycle {
     pub fn new(cycle_length: u64, day_start: u64, day_end: u64) -> Self {
         Self {
             cycle_length: cycle_length.max(1),
-            day_start: day_start.min(cycle_length - 1),
-            day_end: day_end.min(cycle_length),
+            day_start: day_start.min(cycle_length.max(1) - 1),
+            day_end: day_end.min(cycle_length.max(1)),
         }
     }
 
@@ -402,8 +394,8 @@ pub struct SlackTide {
 impl SlackTide {
     pub fn new(start: u64, end: u64, cycle: u64) -> Self {
         Self {
-            start,
-            end,
+            start: start.min(cycle.max(1) - 1),
+            end: end.min(cycle.max(1) - 1),
             cycle: cycle.max(1),
         }
     }
